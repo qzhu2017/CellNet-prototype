@@ -54,7 +54,8 @@ packages: pyocse builds the OpenFF force field through Interchange internals, so
 versions pinned, and PyXtal uses openbabel to rebuild molecules after each CHARMM
 relaxation. It also needs a `charmm` executable on `PATH`. The paper used OpenFF
 **Sage 2.0.0**, the default of pyocse 0.1.3; the pipeline selects it explicitly with
-`--sage 2.0`.
+`--sage 2.0`. The blind scripts use updated Sage 2.1 (`cellnet/forcefields/`), which needs
+pyocse 0.1.6 or later: older versions ignore the choice and fall back to Sage 2.0.
 
 ## Repository layout
 
@@ -65,12 +66,14 @@ relaxation. It also needs a `charmm` executable on `PATH`. The paper used OpenFF
 | `checkpoints/cellnet_flow/` | Trained flow (`best.pt`), normalization and Hall vocabulary (`stats.json`), training history |
 | `checkpoints/cellnet_flow_z12/` | Flow trained on Z′ = 1 + 2 (used by the blind scripts) |
 | `checkpoints/aux_sg_density/` | Space-group and density model (used by the blind scripts) |
+| `checkpoints/sg_knn/` | Fingerprints and space groups of the training molecules, for the nearest-neighbour space-group vote |
 | `datasets/spade-csp/` | Training and test tables derived from SPaDe-CSP ([details](datasets/README.md)) |
 | `datasets/csd-z2/` | Z′ = 2 training and test tables from the CSD ([details](datasets/README.md)) |
-| `EM/` | Post-hoc scoring used by the blind jobs: `rematch.py`, `relax_ref.py`, `score_blind.sh`, `cocrystal_status.py` |
+| `EM/` | Post-hoc scoring used by the blind jobs: `rematch.py`, `relax_ref.py`, `score_blind.sh`, `cocrystal_status.py`; energy correction: `fix_energies.py`, `rescore_energies.sh` |
 | `training/` | Slurm recipes that trained the two new models |
-| `runtime/` | Start-up hook that applies `cellnet/pyxtal_patches.py` in PyXtal's worker processes |
-| `benchmark/` | Benchmark code list, run and summary scripts, per-code results ([details](benchmark/README.md)) |
+| `runtime/` | Start-up hook that applies `cellnet/pyxtal_patches.py` (runtime fixes for PyXtal 1.1.5) in PyXtal's worker processes |
+| `cellnet/forcefields/` | The default force field of the search, updated Sage 2.1 |
+| `benchmark/` | Benchmark code list, run and summary scripts, per-code results ([details](benchmark/README.md)); `blind84.py` runs the same 84 crystals fully blind |
 | `tests/` | Unit tests |
 
 | Script | Purpose |
@@ -140,7 +143,10 @@ from the SMILES alone:
 
 - **Space group and density.** `checkpoints/aux_sg_density/` (`cellnet/aux_model.py`) gives
   p(Hall, Z′ | molecule) and a three-Gaussian density distribution for a given molecule, Hall
-  setting and Z′. On the test molecules the right setting is among the top 1 / 3 / 5 / 10 for
+  setting and Z′. By default p(Hall, Z′) is mixed with the space groups of the 50 most similar
+  training molecules (Morgan fingerprints, Tanimoto, the molecule itself excluded;
+  `cellnet/sg_knn.py`, `checkpoints/sg_knn/`): p = 0.7 p_model + 0.3 p_neighbours
+  (`--sg-knn-weight`, 0 = model only). On the test molecules the right setting is among the top 1 / 3 / 5 / 10 for
   31.4 / 66.7 / 79.4 / 90.8 % (always guessing the most common settings: 21.6 / 54.0 / 76.2 /
   88.8 %). The mean density is off by 1.7 %, and the central 95 % interval holds 94.5 % of the test
   crystals (`checkpoints/aux_sg_density/test_metrics.json`). Each flow draw gets its own density
@@ -150,7 +156,10 @@ from the SMILES alone:
   1,000 Z′ = 2 test molecules (K = 100, `scripts/validate_flow.py`), its best-of-100 error on λ
   (normalised MSE) is 0.036, against 0.337 for the Z′ = 1 model given the same crystals as Z′ = 1;
   on the Z′ = 1 test the two are the same (0.028 and 0.030). For Z′ = 2, `--z2-pairing` sets how the two copies get their
-  conformers (the blind runs use `alternate`).
+  conformers (the blind runs use `alternate`). Z′ = 2 cannot be told from the molecule, so every
+  setting is also searched with Z′ = 2 (`--z2-share`): 70 % of that effort goes to pair-first runs
+  (`cellnet/pair_first.py`: the molecule's lowest pairs in vacuum, placed as rigid units, on every
+  Z′ = 2 box; `--z2-pair-share`) and the rest to the usual one-molecule-at-a-time search.
 - **Special positions.** Molecules can sit on inversion centres, 2-fold axes or mirror planes
   (`run_pipeline.py --wyckoff`, `--keep-special-sites`). A site symmetry is used only if
   conformers of the molecule can have it; for inversion centres exact centrosymmetric
@@ -159,6 +168,9 @@ from the SMILES alone:
 - **No experimental template.** The packing template is a random placement in the chosen
   setting (`--random-template`), and the search never reads the reference
   (`--strict-posthoc-search`).
+- **Force field.** The search relaxes with updated Sage 2.1 (`cellnet/forcefields/`): Sage 2.1 with
+  refitted torsions for nitro, nitramine and nitrate-ester groups; molecules without these groups
+  get Sage 2.1 unchanged. `--sage 2.1` uses the published Sage 2.1.
 
 ```bash
 # plan only: the settings taken, their probabilities and boxes
@@ -172,7 +184,7 @@ python scripts/run_blind.py MYMOL --smiles "<SMILES>" --submit --partition <part
 The most probable Hall settings are taken until they cover 90 % of p(Hall). The boxes are split
 between them in proportion to p, with Z′ = 1 and 2 in each, and special-site runs are added
 (`--special auto`). Each run is cut into array tasks of at most `--chunk-boxes` boxes. The
-`--partition`, `--constraint`, `--cpus` and `--mem` defaults are for our cluster. Results go to
+`--cpus` and `--mem` defaults fit 24-CPU nodes; give `--partition` and `--constraint` for your cluster. Results go to
 `EM_blind/<CODE>/sg_*/` (`--out`).
 
 To score a blind run against a known structure, give `--db` (a PyXtal database holding the CSD
@@ -180,6 +192,35 @@ entry) instead of `--smiles`. Each task then compares its structures with the ex
 search has ended. After the whole array, `EM/score_blind.sh` compares them again, both with the
 experiment and with the experiment relaxed by the same force field (`EM/relax_ref.py`), which
 separates search misses from force-field drift.
+
+PyXtal stores some search energies wrongly: the structure label drops the sign, and a few
+structures are written with 2x (or 4/3x) their energy per molecule. Matching is not affected, but
+energies and ranks are. `cellnet/cif_energy.py` reads the signed value, and
+`sbatch EM/rescore_energies.sh <run folder>` (from the repository root) finds the faulty values by
+re-evaluating them with the box's own force field and rebuilds the scores. Run it on a finished
+run before quoting any Sage energy or rank.
+
+### Fully blind benchmark (84 crystals)
+
+`benchmark/blind84.py` runs the 84 benchmark crystals (78 molecules; polymorphs share one search)
+from their SMILES with the rule above (90 % of p, at most 10 settings, 192 boxes, at least 12 per
+setting); the experimental structures from PyXtal's `test.db` are used only for scoring.
+
+```bash
+python benchmark/blind84.py targets          # blind84/targets.tsv
+python benchmark/blind84.py plan             # plans and task scripts, nothing submitted
+python benchmark/blind84.py submit --partition <partition> --constraint "<features>"
+python benchmark/blind84.py stop --every 10  # optional: stop a molecule's other runs once it is found
+python benchmark/blind84.py status
+sbatch EM/rescore_energies.sh blind84        # once the searches have finished
+python benchmark/blind84.py summary          # blind84/summary.csv: found, closest, Sage rank
+```
+
+Every molecule is one throttled Slurm array of 24-CPU tasks (6 boxes each). The full plans add up
+to about 46,000 boxes, which is roughly 0.9 M CPU-hours if every task runs to the end; `stop`
+cancels the pending tasks of the other runs once every form of a molecule is matched. Options that
+`blind84.py` does not know go to `run_blind.py` (for example `--sg-knn-weight 0` for the model-only
+space-group prior).
 
 Cocrystals and salts use `scripts/run_cocrystal.py --targets targets.json`, a JSON object
 `{"NAME": {"smiles": "<A>.<B>.<B>", "ref_cif": "<path>"}, ...}`: the formula unit with its

@@ -172,7 +172,8 @@ def plan_target(code, fu_smiles, args):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--targets", required=True, help="JSON {code: {smiles: FU SMILES, ref_cif: path}}")
+    ap.add_argument("--targets", required=True, help="JSON {code: {smiles: FU SMILES, ref_cif: path, "
+                    "[polymorphs: {label: cif}]}}; polymorphs = other known forms, scored too (rematch_<label>_0.7/)")
     ap.add_argument("--codes", default=None, help="comma list (default: all targets)")
     ap.add_argument("--out", default=str(ROOT / "EM_cocrystal"))
     ap.add_argument("--checkpoint", default=str(FLOW))
@@ -186,18 +187,18 @@ def main():
     ap.add_argument("--special-boxes", type=int, default=12)
     ap.add_argument("--max-special-runs", type=int, default=3)
     ap.add_argument("--chunk-boxes", type=int, default=6, help="boxes per array task (runs are sliced)")
-    ap.add_argument("--partition", default="Orion",
-                    help="Nebula has only older Intel nodes (Skylake/Cascade Lake); Apus is shared with labmates")
-    ap.add_argument("--constraint", default="genoa|turin",
-                    help="node types: AMD Genoa/Turin ran a 6-box task 1.5x faster than Cascade Lake (2.1 vs 3.2 h); '' = any")
+    ap.add_argument("--partition", default="", help="Slurm partition ('' = the cluster's default)")
+    ap.add_argument("--constraint", default="",
+                    help="Slurm node features, e.g. 'genoa|turin' (AMD Genoa/Turin ran a 6-box task 1.5x faster than "
+                    "Intel Cascade Lake, 2.1 vs 3.2 h); '' = any")
     ap.add_argument("--cpus", type=int, default=24)
     ap.add_argument("--mem", default="40G", help="measured peak ~20 GB at 24 CPUs")
     ap.add_argument("--throttle", type=int, default=2, help="array tasks running at once per system")
     ap.add_argument("--nice", type=int, default=200, help="below the user's other jobs: cocrystals fill leftover CPUs")
     ap.add_argument("--k", type=int, default=192)
     ap.add_argument("--seed", type=int, default=7)
-    ap.add_argument("--sage", default="2.1")
-    ap.add_argument("--time", default="2-00:00:00", help="tasks take 2-7 h; <= 2 days keeps Nebula eligible")
+    ap.add_argument("--sage", default="updated", help="force field: updated (updated Sage 2.1, default), 2.1 (published Sage 2.1), or an *.offxml file")
+    ap.add_argument("--time", default="2-00:00:00", help="wall time per array task (tasks take 2-7 h)")
     ap.add_argument("--plan-only", action="store_true")
     ap.add_argument("--submit", action="store_true")
     args = ap.parse_args()
@@ -246,11 +247,16 @@ def main():
                 + f" 2>&1 | tee {out / tk['tag']}/pipeline.log\n"
                 # post-hoc scoring of this task only (the search above never sees the reference)
                 + f"python EM/rematch.py {tk['tag']} --dir {out} --nproc $NPROC --cutoff 0.7 "
-                  f"--ref-cif {ref_cif} --label exp || true\n")
+                  f"--ref-cif {ref_cif} --label exp || true\n"
+                # other known forms of the same composition (targets "polymorphs": {label: cif}), own folders
+                + "".join(f"python EM/rematch.py {tk['tag']} --dir {out} --nproc $NPROC --cutoff 0.7 "
+                          f"--ref-cif {Path(c).resolve()} --label {lab} || true\n"
+                          for lab, c in t.get("polymorphs", {}).items()))
         job = out / "run_array.sh"
         job.write_text(
             "#!/bin/bash\n"
-            f"#SBATCH --partition={args.partition}\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n"
+            + (f"#SBATCH --partition={args.partition}\n" if args.partition else "")
+            + "#SBATCH --nodes=1\n#SBATCH --ntasks=1\n"
             f"#SBATCH --cpus-per-task={args.cpus}\n#SBATCH --mem={args.mem}\n"
             + (f"#SBATCH --constraint={args.constraint}\n" if args.constraint else "")
             + f"#SBATCH --time={args.time}\n#SBATCH --job-name=cc-{code}\n#SBATCH --nice={args.nice}\n"

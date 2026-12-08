@@ -16,6 +16,7 @@ import copy
 import csv
 import json
 import multiprocessing as mp
+import os
 import random
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
@@ -2545,7 +2546,56 @@ def _pregen_component_pool(smi: str, wps, *, n_iter: int = 20, n_conf: int = 200
         if extra:
             pool = list(pool or []) + extra
             kind = f"{kind}+ci{len(extra)}"
+    pool, n_bad = _drop_broken_conformers(pool)
+    if n_bad:
+        kind = f"{kind}-broken{n_bad}"
+        print(f"  dropped {n_bad} broken conformers (atoms on top of each other)", flush=True)
     return pool, kind
+
+
+def _drop_broken_conformers(pool, factor: float = 1.2):
+    """Drop conformers with atoms on top of each other. PyXtal's torsion-grid extras (generate_molecules) set
+    torsions on a 90-degree grid without a clash check: for OSEWEQ 40 of 132 conformers had H atoms 0.93 A
+    apart; they cannot be relaxed (CHARMM stops) and only waste samples. A conformer is kept when its
+    distance-based bonds (d < factor x the covalent-radius sum) are the bonds most of the pool has and no two
+    unbonded atoms are closer than half their van der Waals radii summed; all members of a pool share one atom
+    order. PyXtal now rejects such extras itself (pyxtal/molecule.py _is_intact, patched 2026-11-28); this is the
+    second line of defence."""
+    if not pool or len(pool) < 2:
+        return pool, 0
+    from collections import Counter
+
+    from ase.data import covalent_radii
+    from pymatgen.core import Element
+
+    def bonds(m):
+        X = np.asarray(m.mol.cart_coords, float)
+        r = np.array([covalent_radii[Element(str(e)).Z] for e in m.mol.species])
+        d = np.linalg.norm(X[:, None] - X[None], axis=-1)
+        i, j = np.where(np.triu(d < factor * (r[:, None] + r[None]), 1))
+        return frozenset(zip(i.tolist(), j.tolist()))
+
+    try:
+        sets = [bonds(m) for m in pool]
+    except Exception as exc:  # unexpected molecule object: keep the pool as it is
+        print(f"  broken-conformer check skipped ({exc})", flush=True)
+        return pool, 0
+    ref = Counter(sets).most_common(1)[0][0]
+    from ase.data import vdw_radii
+
+    def clash_free(m, bset):
+        # no two unbonded atoms closer than half their van der Waals radii summed (H-H 0.93 A is
+        # not a "bond" by the covalent test, so overlap is checked on its own)
+        X = np.asarray(m.mol.cart_coords, float)
+        v = np.nan_to_num(vdw_radii[[Element(str(e)).Z for e in m.mol.species]], nan=2.0)
+        lim = 0.5 * (v[:, None] + v[None])
+        np.fill_diagonal(lim, 0.0)
+        for i, j in bset:
+            lim[i, j] = lim[j, i] = 0.0
+        return not (np.linalg.norm(X[:, None] - X[None], axis=-1) < lim).any()
+
+    kept = [m for m, b in zip(pool, sets) if b == ref and clash_free(m, b)]
+    return kept, len(pool) - len(kept)
 
 
 def _single_smiles():
@@ -2572,14 +2622,41 @@ def _pregen_component_pool_base(smi: str, wps, *, n_iter: int = 20, n_conf: int 
             return None, "rigid"
         return [m0], "rigid"
 
-    pool = generate_molecules(
-        smi,
-        wps=wps,
-        N_iter=n_iter,
-        N_conf=n_conf,
-        tol=0.5,
-    )
-    return pool, "flexible"
+    # CELLNET_CHARGE_RULE: "atom" (PyXtal's rule: any atom with a formal charge makes the molecule "charged",
+    # so every nitro compound, N+/O- with net charge 0, gets raw torsion extras without MMFF refinement) or
+    # "net" (charged only if the net formal charge is nonzero; nitro compounds then follow the neutral rules).
+    rule = os.environ.get("CELLNET_CHARGE_RULE", "atom").strip().lower()
+    import pyxtal.molecule as _pm
+
+    orig = _pm._is_charged_smiles
+    if rule == "net":
+        _pm._is_charged_smiles = _net_charged_smiles
+    try:
+        pool = generate_molecules(
+            smi,
+            wps=wps,
+            N_iter=n_iter,
+            N_conf=n_conf,
+            tol=0.5,
+        )
+    finally:
+        _pm._is_charged_smiles = orig
+    return pool, "flexible" + ("+netq" if rule == "net" else "")
+
+
+def _net_charged_smiles(smile: str) -> bool:
+    """True only if the molecule's net formal charge is nonzero (nitro N+/O- pairs do not count)."""
+    try:
+        from rdkit import Chem
+
+        m = Chem.MolFromSmiles(smile)
+        if m is not None:
+            return sum(a.GetFormalCharge() for a in m.GetAtoms()) != 0
+    except Exception:
+        pass
+    from pyxtal.molecule import _is_charged_smiles
+
+    return _is_charged_smiles(smile)
 
 
 def _component_pool_cache_key(smi: str, wps) -> tuple:
@@ -2900,6 +2977,149 @@ def build_pyxtal_template(
     return xtal
 
 
+class BoxGiveUp(BaseException):
+    """Raised in the main thread when a box stops producing structures (see BoxWatchdog).
+    A BaseException, so PyXtal's ``except Exception`` handlers cannot swallow it."""
+
+
+_WATCHDOG = None  # the BoxWatchdog guarding the box that is running in this process
+
+
+def _sigusr1_box_give_up(signum, frame):
+    w = _WATCHDOG
+    if w is not None and w.active and w.reason:
+        raise BoxGiveUp(w.reason)
+
+
+def count_box_structures(workdir: Path) -> int:
+    """Structures PyXtal has written to the box's ``*all.cif`` files (the header has no data_ line)."""
+    n = 0
+    for f in Path(workdir).glob("*all.cif"):
+        try:
+            data = f.read_bytes()
+        except OSError:
+            continue
+        n += data.count(b"\ndata_") + data.startswith(b"data_")
+    return n
+
+
+class BoxWatchdog:
+    """Give up on one box when it stops producing structures.
+
+    PyXtal has no limit of its own here:
+    - QRS searches a too-small box's whole grid (~1e17 points) for a valid candidate.
+    - DFS waits on a worker whose batch timeout was swallowed.
+    Either way one box blocks a task until the Slurm limit kills it.
+
+    A thread polls the box's CIF. When no structure has appeared ``first_min`` minutes after
+    the start, or no new structure for ``stall_min`` minutes, it sends SIGUSR1 to this
+    process every 10 s. The handler raises BoxGiveUp in the main thread, and resending makes
+    sure a bare ``except:`` inside PyXtal cannot keep it.
+
+    Structures already written stay in the CIF, so EM/rematch.py still sees them.
+    Without the main thread (signals need it), or with both limits off, it does nothing.
+    """
+
+    def __init__(self, workdir: Path, first_min: float | None, stall_min: float | None,
+                 poll_s: float = 60.0, resend_s: float = 10.0):
+        self.workdir = Path(workdir)
+        self.first_min = float(first_min) if first_min else 0.0
+        self.stall_min = float(stall_min) if stall_min else 0.0
+        self.poll_s, self.resend_s = float(poll_s), float(resend_s)
+        self.active = False
+        self.reason: str | None = None
+        self._stop = None
+        self._thread = None
+
+    def __enter__(self):
+        import signal
+        import threading
+
+        global _WATCHDOG
+        if not (self.first_min or self.stall_min) or threading.current_thread() is not threading.main_thread():
+            return self
+        if signal.getsignal(signal.SIGUSR1) is not _sigusr1_box_give_up:
+            signal.signal(signal.SIGUSR1, _sigusr1_box_give_up)  # stays installed; inert when idle
+        self._stop = threading.Event()
+        self.active = True
+        _WATCHDOG = self
+        self._thread = threading.Thread(target=self._watch, name="box-watchdog", daemon=True)
+        self._thread.start()
+        return self
+
+    def _watch(self):
+        import os
+        import signal
+        import time
+
+        t0 = time.time()
+        last_n = count_box_structures(self.workdir)  # 0 for a fresh box
+        last_change = t0
+        while not self._stop.wait(self.poll_s):
+            n = count_box_structures(self.workdir)
+            now = time.time()
+            if n > last_n:
+                last_n, last_change = n, now
+            if last_n == 0 and self.first_min and now - t0 > 60.0 * self.first_min:
+                self.reason = f"no structure after {self.first_min:g} min"
+            elif last_n > 0 and self.stall_min and now - last_change > 60.0 * self.stall_min:
+                self.reason = f"no new structure for {self.stall_min:g} min ({last_n} written)"
+            if self.reason:
+                print(f"    box watchdog: {self.reason}; giving up on this box", flush=True)
+                while not self._stop.is_set():
+                    os.kill(os.getpid(), signal.SIGUSR1)
+                    self._stop.wait(self.resend_s)
+                return
+
+    def __exit__(self, exc_type, exc, tb):
+        global _WATCHDOG
+        if self._stop is None:
+            return False
+        for _ in range(1000):
+            try:  # a resent signal may land here; retry until the handler is inert
+                self.active = False
+                break
+            except BoxGiveUp:
+                continue
+        self._stop.set()
+        self._thread.join(timeout=30)
+        if _WATCHDOG is self:
+            _WATCHDOG = None
+        return False
+
+
+def stop_box_workers(exc: BaseException | None = None) -> None:
+    """Terminate the worker processes a box left behind. PyXtal never closes its spawn Pool
+    (it relies on garbage collection), and a hung worker would keep a CPU busy into the next
+    box. The pools are found in the frames of ``exc``'s traceback; any other multiprocessing
+    children of this process are terminated too (boxes run one at a time, so all belong to
+    the box)."""
+    import multiprocessing.pool as mpp
+
+    tb = exc.__traceback__ if exc is not None else None
+    while tb is not None:
+        for v in list(tb.tb_frame.f_locals.values()):
+            try:
+                if isinstance(v, mpp.Pool):
+                    v.terminate()
+                elif isinstance(v, ProcessPoolExecutor):
+                    v.shutdown(wait=False, cancel_futures=True)
+            except Exception:  # noqa: BLE001
+                pass
+        tb = tb.tb_next
+    children = mp.active_children()
+    for p in children:
+        try:
+            p.terminate()
+        except Exception:  # noqa: BLE001
+            pass
+    for p in children:
+        p.join(10)
+        if p.is_alive():
+            p.kill()
+            p.join(5)
+
+
 def run_conf_qrs_one(
     dedup_idx: int,
     smiles: str,
@@ -2927,7 +3147,16 @@ def run_conf_qrs_one(
     wyckoff: str | None = None,
     z2_pairing: str | None = None,
     pair_box: int = 0,
+    first_timeout_min: float | None = 300.0,
+    stall_timeout_min: float | None = 300.0,
 ) -> ConfQRSRecord:
+    """One conformational search (PyXtal QRS, or DFS for special sites) in one box.
+
+    ``first_timeout_min`` / ``stall_timeout_min``: give up on the box when it has written no
+    structure that long after the start, or no new one for that long (BoxWatchdog; None or 0
+    turns a limit off). A box that gives up returns a record whose ``error`` starts with
+    "gave up:". Structures it already wrote stay in its CIF.
+    """
     qrs_conf = _import_qrs_conf_helpers()
     from pymatgen.analysis.structure_matcher import StructureMatcher
     from pyxtal.optimize import QRS
@@ -3175,11 +3404,30 @@ def run_conf_qrs_one(
         qrs.opt_lat = True
 
     t0 = perf_counter()
-    if enable_reference_matching and ref_pmg is not None:
-        success_rate = qrs.run(ref_pmg=ref_pmg, max_rmsd=0.3)
-    else:
-        success_rate = qrs.run(max_rmsd=0.3)
+    gave_up = None
+    try:
+        with BoxWatchdog(workdir, first_timeout_min, stall_timeout_min):
+            if enable_reference_matching and ref_pmg is not None:
+                success_rate = qrs.run(ref_pmg=ref_pmg, max_rmsd=0.3)
+            else:
+                success_rate = qrs.run(max_rmsd=0.3)
+    except BoxGiveUp as exc:
+        stop_box_workers(exc)
+        gave_up, success_rate = f"gave up: {exc}", None
+    except ValueError as exc:
+        # PyXtal's gen_summary takes np.min of an empty energy list when every batch of
+        # generation 0 timed out, i.e. the box could not be built at all.
+        stop_box_workers(exc)
+        if "zero-size array" in str(exc) and count_box_structures(workdir) == 0:
+            gave_up, success_rate = "gave up: no structure in generation 0 (every batch timed out)", None
+        else:
+            raise
+    except BaseException as exc:
+        stop_box_workers(exc)
+        raise
     time_min = (perf_counter() - t0) / 60.0
+    if gave_up:
+        print(f"    {gave_up} ({count_box_structures(workdir)} structures kept, {time_min:.1f} min)", flush=True)
 
     return ConfQRSRecord(
         dedup_idx=dedup_idx,
@@ -3188,6 +3436,7 @@ def run_conf_qrs_one(
         time_min=time_min,
         workdir=str(workdir),
         n_conformers=n_conformers,
+        error=gave_up,
         restart=restart,
         seed=seed,
         selection_channel=selection_channel,

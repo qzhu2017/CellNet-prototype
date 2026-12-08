@@ -24,5 +24,6 @@ datasets/csd-z2/*_precomputed*
 
 # Default output folders of scripts/run_blind.py and scripts/run_cocrystal.py; training logs
 EM_blind/
+blind84/
 EM_cocrystal/
 training/**/*.out

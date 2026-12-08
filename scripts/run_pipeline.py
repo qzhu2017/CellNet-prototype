@@ -264,10 +264,11 @@ def main() -> None:
         default=None,
         metavar="VERSION|OFFXML",
         help=(
-            "OpenFF (Sage) force field for the CHARMM search: a version such as 2.0 or 2.1, "
-            "or a full file name such as openff-2.0.0.offxml. Sets PYOCSE_OPENFF for this "
-            "process and its QRS workers (pyocse >= 0.1.6 resolves versions); default: "
-            "pyocse's default (Sage 2.1 unless PYOCSE_OPENFF is set)."
+            "OpenFF (Sage) force field for the CHARMM search: 'updated' (updated Sage 2.1, "
+            "cellnet/forcefields: Sage 2.1 plus four twist terms for nitro groups and ring-nitramine "
+            "C-N bonds; identical to Sage 2.1 for molecules without them), a version such as 2.0 "
+            "or 2.1, or a full file name such as openff-2.0.0.offxml. Sets PYOCSE_OPENFF for this "
+            "process and its QRS workers; default: PYOCSE_OPENFF if set, else updated Sage 2.1."
         ),
     )
     parser.add_argument(
@@ -475,6 +476,29 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--box-first-timeout",
+        type=float,
+        default=300.0,
+        metavar="MIN",
+        help=(
+            "Give up on a conf-QRS box that has written no structure this many minutes after "
+            "it started (0 = never). Covers boxes PyXtal cannot fill: QRS walking the whole grid "
+            "of a too-small cell, DFS waiting on a hung generator. Healthy boxes finish "
+            "generation 0 in about 1 min (99%% within 55 min; the slowest real ones about 4.5 h) "
+            "(default: 300)"
+        ),
+    )
+    parser.add_argument(
+        "--box-stall-timeout",
+        type=float,
+        default=300.0,
+        metavar="MIN",
+        help=(
+            "Give up on a box that has written no new structure for this many minutes, keeping "
+            "what it wrote (0 = never) (default: 300)"
+        ),
+    )
+    parser.add_argument(
         "--adaptive-relax",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -572,6 +596,18 @@ def main() -> None:
         "(and the conformer clusters).",
     )
     parser.add_argument(
+        "--pair-first",
+        default=None,
+        metavar="PAIRS_NPZ",
+        help="Z′ = 2 pair-first search (cellnet/pair_first.py): in each selected box, place the lowest "
+        "vacuum pairs of this file (cellnet.pair_first build: blind, from the SMILES) as rigid units "
+        "at random orientations and positions and relax them with the cell free, instead of the "
+        "conformational QRS. Needs one molecule, Z′ = 2, general positions, no --adaptive-relax.",
+    )
+    parser.add_argument("--pair-top", type=int, default=4, help="--pair-first: lowest vacuum pairs used")
+    parser.add_argument("--pair-starts", type=int, default=2000,
+                        help="--pair-first: rigid starts per box, shared round-robin by the pairs")
+    parser.add_argument(
         "--density-ladder",
         type=str,
         default=None,
@@ -602,10 +638,12 @@ def main() -> None:
             parser.error("--density-ladder must be comma-separated numbers")
         if not args.density_ladder or any(not 0.1 <= r <= 2.0 for r in args.density_ladder):
             parser.error("--density-ladder ratios must lie in [0.1, 2.0]")
-    if args.ff_name:
-        # Must be set before pyocse is imported anywhere in this process; spawned
-        # QRS workers inherit the environment.
-        os.environ["PYOCSE_OPENFF"] = args.ff_name
+    from cellnet.forcefields import resolve_sage
+
+    ff_explicit = bool(args.ff_name)
+    # Must be set before pyocse is imported anywhere in this process; spawned
+    # QRS workers inherit the environment.
+    args.ff_name = os.environ["PYOCSE_OPENFF"] = resolve_sage(args.ff_name)
     try:
         validate_cell_blind_args(args)
     except ValueError as exc:
@@ -614,6 +652,13 @@ def main() -> None:
         parser.error("Provide --checkpoint or --flow-npz")
     if args.conf_restarts < 1:
         parser.error("--conf-restarts must be >= 1")
+    if args.pair_first:
+        if args.adaptive_relax:
+            parser.error("--pair-first relaxes with the cell free only; drop --adaptive-relax")
+        if args.wyckoff or args.zprime is None or abs(float(args.zprime) - 2.0) > 1e-6:
+            parser.error("--pair-first needs --zprime 2 on general positions (no --wyckoff)")
+        if not Path(args.pair_first).is_file():
+            parser.error(f"--pair-first: {args.pair_first} not found")
     if args.stop_after_first_hit and args.strict_posthoc_search:
         parser.error("--stop-after-first-hit needs live reference matching (incompatible with --strict-posthoc-search)")
     if args.conf_seed_stride < 1:
@@ -680,7 +725,7 @@ def main() -> None:
     try:
         import pyocse.forcefield as _pf
 
-        print(f"OpenFF: {_pf.DEFAULT_OPENFF}" + ("  (--ff-name)" if args.ff_name else "  (pyocse default)"))
+        print(f"OpenFF: {_pf.DEFAULT_OPENFF}" + ("  (--sage)" if ff_explicit else "  (default)"))
     except Exception:
         print(f"OpenFF: {os.environ.get('PYOCSE_OPENFF', 'pyocse default')}")
     if true_cellpar is not None and not args.cell_blind:
@@ -1034,11 +1079,16 @@ def main() -> None:
     )
     component_pool_cache: dict = {}
     forcefield_info_cache: dict = {}
+    pair_calc_cache: dict = {}  # --pair-first: one Sage setup for every box
 
-    def _run_conf_sweep(relax_lattice: bool, schedule_root: Path) -> list[ConfQRSRecord]:
-        """One full conformational-QRS pass over every selected cell."""
+    def _run_conf_sweep(relax_lattice: bool, schedule_root: Path,
+                        skip: set[int] | None = None) -> list[ConfQRSRecord]:
+        """One full conformational-QRS pass over every selected cell (except ``skip``)."""
         produced: list[ConfQRSRecord] = []
         for box_i, u in enumerate(targets):
+            if skip and u.dedup_idx in skip:
+                print(f"  conf QRS #{u.dedup_idx}: skipped (gave up in the first pass)", flush=True)
+                continue
             if args.z2_pairing == "alternate":
                 pairing, pair_box = ("mirror", "twin")[box_i % 2], box_i // 2
             else:
@@ -1061,6 +1111,21 @@ def main() -> None:
                     flush=True,
                 )
                 try:
+                    if args.pair_first:
+                        from cellnet.pair_first import run_pair_first_one
+
+                        rec = run_pair_first_one(
+                            u.dedup_idx, smiles, hall, cp, workdir, pairs_npz=args.pair_first,
+                            top=args.pair_top, n_starts=args.pair_starts, nproc=args.conf_nproc,
+                            seed=conf_seed, calc_cache=pair_calc_cache, selection_channel=channel,
+                            restart=restart,
+                        )
+                        print(f"    done: pair-first, {rec.time_min:.1f} min"
+                              + (f", {rec.error}" if rec.error else ""), flush=True)
+                        produced.append(rec)
+                        result.conf_qrs.append(rec)
+                        save_pipeline_artifacts(result, out_dir, flow_seed=args.seed)
+                        continue
                     rec = run_conf_qrs_one(
                         u.dedup_idx,
                         smiles,
@@ -1090,6 +1155,8 @@ def main() -> None:
                         wyckoff=args.wyckoff,
                         z2_pairing=None if pairing == "same" else pairing,
                         pair_box=pair_box,
+                        first_timeout_min=args.box_first_timeout,
+                        stall_timeout_min=args.box_stall_timeout,
                     )
                     print(
                         f"    done: success_rate={rec.success_rate}  "
@@ -1160,7 +1227,10 @@ def main() -> None:
                 f"{fallback_mode} ===",
                 flush=True,
             )
-            fallback_records = _run_conf_sweep(fallback_relax, fallback_root)
+            # A box that gave up could not generate structures; the other relaxation mode
+            # uses the same generator, so it would only burn the same time again.
+            gave_up = {r.dedup_idx for r in primary_records if (r.error or "").startswith("gave up")}
+            fallback_records = _run_conf_sweep(fallback_relax, fallback_root, skip=gave_up)
             if conf_sweep_had_hit(fallback_records):
                 print(f"  adaptive fallback recovered a match ({fallback_mode})", flush=True)
             else:

@@ -38,7 +38,8 @@ def main():
     sm = StructureMatcher(ltol=0.3, stol=0.3, angle_tol=5); sml = StructureMatcher(ltol=0.5, stol=0.7, angle_tol=15)
     # full-cell retry: a relaxed crystal that lost exact centring no longer reduces to the same primitive cell
     smf = StructureMatcher(ltol=0.5, stol=0.7, angle_tol=15, primitive_cell=False)
-    summary = {"style": a.style, "parameters_from": str(xmls[0]) if xmls else "default"}
+    summary = {"style": a.style, "parameters_from": str(xmls[0]) if xmls else "default",
+               "openff": os.environ.get("PYOCSE_OPENFF")}  # must be the run's force field (run_blind exports it)
     for mode, opt_lat in (("box_free", True), ("box_frozen", False)):
         res = optimizer(exp.copy(), info, str(out / "calc"), tag=f"exp_{mode}", opt_lat=opt_lat, skip_mlp=True)
         if res is None:

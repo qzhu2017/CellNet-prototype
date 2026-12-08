@@ -47,9 +47,19 @@ def _bond_features(bond: Chem.Bond) -> list[float]:
     return _one_hot(int(bond.GetBondType()), [int(b) for b in BOND_TYPES])
 
 
+# Monatomic ions written the PyXtal way ("Cl-", "Na+"; pyxtal.constants.single_smiles), which PyXtal and pyocse
+# need for salts, are not valid SMILES for RDKit; rdkit_smiles() brackets them ("[Cl-]") for RDKit only.
+_PYXTAL_IONS = ("Cl-", "F-", "Br-", "I-", "Li+", "Na+", "K+", "Cs+", "Rb+")
+
+
+def rdkit_smiles(smiles: str) -> str:
+    """The SMILES with PyXtal-style monatomic ion components ("Cl-") bracketed for RDKit ("[Cl-]")."""
+    return ".".join(f"[{c}]" if c in _PYXTAL_IONS else c for c in smiles.split("."))
+
+
 def smiles_to_graph(smiles: str) -> Data | None:
     """Convert SMILES to a PyG graph with atom and bond features."""
-    mol = Chem.MolFromSmiles(smiles)
+    mol = Chem.MolFromSmiles(rdkit_smiles(smiles))
     if mol is None:
         return None
 
