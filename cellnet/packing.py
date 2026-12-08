@@ -110,7 +110,9 @@ def cellpar_in_predicted_volume_range(
 @lru_cache(maxsize=4096)
 def molecular_weight(smiles: str) -> float | None:
     """RDKit molecular weight (g/mol); cached because QRS asks per stage per draw."""
-    mol = Chem.MolFromSmiles(smiles)
+    from cellnet.graph import rdkit_smiles
+
+    mol = Chem.MolFromSmiles(rdkit_smiles(smiles))
     if mol is None:
         return None
     return float(Descriptors.MolWt(mol))
