@@ -32,7 +32,9 @@ One plan per molecule, from the SMILES alone:
     (sg_<Hall>_z2) keeps the top (1 - share) of the boxes at full depth.
   * Special sites: only site symmetries a conformer of the molecule can adopt (inversion centre, 2-fold
     axis, mirror ...), --special-boxes per arrangement.
---pair-first instead runs every Z′ = 2 box both ways (pair-first and one at a time on the same boxes).
+--pair-first instead runs every Z′ = 2 box both ways (pair-first and one at a time on the same boxes); --z2-split halves
+searches each Z′ = 2 box once (pair-first on the even selection ranks, one at a time on the odd ones, both at full
+depth), and --min-boxes 0 keeps the total at exactly --total-boxes (no top-up).
 
 Energies: before quoting a Sage energy or rank, run EM/rescore_energies.sh on the finished run (it corrects search
 structures that PyXtal stored with a wrong energy; see cellnet/cif_energy.py).
@@ -77,12 +79,16 @@ PROTOCOL = [
 ]
 
 
-def plan(probs, top_p, max_halls, total_boxes, min_boxes, zprimes=(1.0, 2.0), z2_share=0.4):
+def plan(probs, top_p, max_halls, total_boxes, min_boxes, zprimes=(1.0, 2.0), z2_share=0.4, min_boxes_z1=0):
     """Rank Hall settings by p(Hall) = sum over Z′ (the space-group head ranks the right
     setting well, but its Z′ choice is weak: AUC 0.71 on the test set), take the top
     settings until their probability reaches top_p (at most max_halls), and run each with
     every Z′ in ``zprimes``. Boxes go to settings in proportion to p(Hall); within a setting
-    Z′ = 2 gets ``z2_share`` of them."""
+    Z′ = 2 gets ``z2_share`` of them. Each (setting, Z′) run then gets at least ``min_boxes``,
+    which can take the total above ``total_boxes``; with ``min_boxes`` = 0 there is no top-up and
+    exactly ``total_boxes`` are split (largest remainder), runs that get none being dropped.
+    ``min_boxes_z1`` then tops up the Z′ = 1 runs only (a low-prior setting with 6 cells missed YOKBIK,
+    found with 64), leaving the Z′ = 2 runs at their share."""
     p_hall = {}
     for hall, _zp, p in probs:
         p_hall[hall] = p_hall.get(hall, 0.0) + p
@@ -99,8 +105,37 @@ def plan(probs, top_p, max_halls, total_boxes, min_boxes, zprimes=(1.0, 2.0), z2
         for z in zprimes:
             share = (z2_share if z == 2.0 else 1.0 - z2_share) if len(zprimes) > 1 else 1.0
             groups.append({"hall": h, "zprime": z, "prob": round(p_hall[h], 4),
-                           "boxes": max(min_boxes, round(n_h * share))})
+                           "boxes": max(min_boxes, round(n_h * share)), "raw": n_h * share})
+    if min_boxes <= 0:
+        floor = [int(g["raw"]) for g in groups]
+        order = sorted(range(len(groups)), key=lambda i: -(groups[i]["raw"] - floor[i]))
+        for i in order[: total_boxes - sum(floor)]:
+            floor[i] += 1
+        for g, n in zip(groups, floor):
+            g["boxes"] = n
+        groups = [g for g in groups if g["boxes"] > 0]
+    for g in groups:
+        del g["raw"]
+        if g["zprime"] == 1.0:
+            g["boxes"] = max(g["boxes"], min_boxes_z1)
     return groups, cum
+
+
+def skip_rare_z2(groups, probs, halls=(90, 290), max_p=0.01):
+    """Drop the general-position Z′ = 2 runs of the Hall settings in ``halls`` whose predicted p(Hall, Z′ = 2) is below
+    ``max_p``. Default C2/c and Pbca: Z′ = 2 puts 16 molecules in their cells, the most expensive boxes (up to ~40 CPU-h
+    each, the 9-12 h stragglers of the floor reruns), yet it is 2.1% of their training crystals; for eight of nine blind
+    targets the model gave it under 0.4% (UJIRIO01's Pbca Z′ = 2, 2.5%, is kept). Replayed on those nine runs it saved
+    1,230 of 27,136 CPU-h and kept the cells of every Z′ = 2 form searched (UJIRIO02, BOQQUT01, ACSALA24, XAFPAY02,
+    OSEWEQ). Returns (kept groups, dropped Hall numbers)."""
+    p2 = {}
+    for h, z, p in probs:
+        if abs(float(z) - 2.0) < 1e-6:
+            p2[h] = p2.get(h, 0.0) + p
+    drop = {g["hall"] for g in groups
+            if g["hall"] in halls and abs(float(g["zprime"]) - 2.0) < 1e-6 and p2.get(g["hall"], 0.0) < max_p}
+    kept = [g for g in groups if not (g["hall"] in drop and abs(float(g["zprime"]) - 2.0) < 1e-6 and not g.get("wyckoff"))]
+    return kept, sorted(drop)
 
 
 def _normalizer_letter_maps(g):
@@ -253,7 +288,10 @@ def main():
     ap.add_argument("--special-groups", type=int, default=3,
                     help="besides the planned Hall settings, the most probable settings that have a "
                     "special site the molecule fits")
-    ap.add_argument("--special-zprimes", default="0.5,1,2", help="Z′ values for special-site arrangements")
+    ap.add_argument("--special-zprimes", default="0.5",
+                    help="Z′ values for special-site arrangements (default 0.5: one molecule on one special site; "
+                    "'0.5,1,2' adds two or four molecules on different sites, which were 192 of YOKBIK's 252 site cells "
+                    "and found nothing that the Z′ = 1/2 and general cells did not)")
     ap.add_argument("--special-max-sites", type=int, default=4, help="most molecules in the asymmetric unit")
     ap.add_argument("--max-special-runs", type=int, default=8,
                     help="most special-site runs per Hall setting (fewest molecules per cell first)")
@@ -261,6 +299,20 @@ def main():
     ap.add_argument("--z2-pair-share", type=float, default=0.7,
                     help="share of each general-position Z′ = 2 group's boxes run pair-first (sg_<Hall>_z2_pair); "
                     "the rest run one molecule at a time. 0 = no pair-first")
+    ap.add_argument("--pythonpath", default="",
+                    help="directory put first on PYTHONPATH (after runtime/) in every task, pair-pool and scoring "
+                    "job, e.g. a PyXtal source snapshot to run instead of the installed one")
+    ap.add_argument("--frozen", choices=["pass", "inline"], default="pass",
+                    help="frozen-lattice structures of general-position QRS boxes: 'pass' runs a second, "
+                    "fixed-lattice sweep over the same boxes (--adaptive-relax); 'inline' saves each trial's "
+                    "fixed-lattice minimum from its own lattice-free relaxation instead (run_pipeline "
+                    "--save-frozen, about a third less CPU; needs a PyXtal with QRS(save_frozen)). Special-site "
+                    "(DFS) boxes keep the separate pass")
+    ap.add_argument("--z2-split", choices=["overlap", "halves"], default="overlap",
+                    help="general-position Z′ = 2 cells: 'overlap' runs pair-first on every cell with --z2-pair-share "
+                    "of the starts and one-at-a-time on the top (1 - share) of the same cells; 'halves' searches each "
+                    "cell once, pair-first on the even selection ranks and one-at-a-time (mirror/twin) on the odd "
+                    "ones, both at full depth (--pair-starts starts, all generations)")
     ap.add_argument("--pair-first", action="store_true",
                     help="run every general-position Z′ = 2 box both ways (pair-first on the same boxes as the "
                     "one-at-a-time run) instead of splitting them by --z2-pair-share")
@@ -273,7 +325,19 @@ def main():
     ap.add_argument("--pair-cpus", type=int, default=48, help="CPUs of the pair-pool job")
     ap.add_argument("--plan-only", action="store_true", help="print the plan; skip the job scripts")
     ap.add_argument("--total-boxes", type=int, default=128)
-    ap.add_argument("--min-boxes", type=int, default=8)
+    ap.add_argument("--min-boxes", type=int, default=8,
+                    help="at least this many cells per (setting, Z′) run, which can take the total above --total-boxes; "
+                    "0 = no top-up: exactly --total-boxes cells, split in proportion to p")
+    ap.add_argument("--min-boxes-z1", type=int, default=0,
+                    help="at least this many cells per Z′ = 1 run only (Z′ = 2 runs keep their share); "
+                    "can take the total above --total-boxes. 0 = off")
+    ap.add_argument("--site-z2", choices=["both", "pair"], default="both",
+                    help="general-position Z′ = 2 cells when the molecule fits a special site: 'both' (default) keeps "
+                    "the one-at-a-time and dimer-based cells, 'pair' keeps the dimer-based cells only")
+    ap.add_argument("--skip-z2-halls", default="90,290",
+                    help="Hall settings whose general-position Z′ = 2 runs are dropped when the predicted p(Hall, Z′ = 2) "
+                    "is below --skip-z2-max-p (default C2/c and Pbca: 16 molecules per cell, rare); '' = keep them")
+    ap.add_argument("--skip-z2-max-p", type=float, default=0.01)
     ap.add_argument("--k", type=int, default=192)
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--sage", default="updated", help="force field: updated (updated Sage 2.1, default), 2.1 (published Sage 2.1), or an *.offxml file")
@@ -317,7 +381,11 @@ def main():
     else:
         zps = tuple(float(z) for z in args.zprimes.split(","))
         groups, cum = plan(probs, args.sg_top_p, args.max_halls, args.total_boxes, args.min_boxes,
-                           zprimes=zps, z2_share=args.z2_share)
+                           zprimes=zps, z2_share=args.z2_share, min_boxes_z1=args.min_boxes_z1)
+    z2_skipped = []
+    if args.skip_z2_halls and not args.groups:  # settings given with --groups are run as asked
+        groups, z2_skipped = skip_rare_z2(groups, probs, tuple(int(h) for h in args.skip_z2_halls.split(",")),
+                                          args.skip_z2_max_p)
 
     from pyxtal.symmetry import Group
 
@@ -328,6 +396,7 @@ def main():
     # the Z′ values and the space groups only; never from the CSD entry.
     special_note = "off"
     special = []
+    site_fits = False
     if args.special != "off" and not args.only_pair_first:
         fits = SiteFit(smiles)
         sp_zps = [float(z) for z in args.special_zprimes.split(",")]
@@ -362,6 +431,7 @@ def main():
                                 "site_symmetry": symm, "n_arrangements": len(runs),
                                 "tag": f"sg_{h}_site_{''.join(labels)}"})
         ok = sorted(k for k, v in fits.cache.items() if v)
+        site_fits = bool(ok)
         special_note = (f"molecule fits site symmetries {ok}" if ok else
                         f"no conformer fits any special site (tested {sorted(fits.cache)})")
     groups = special if args.only_special else groups + special
@@ -374,6 +444,17 @@ def main():
     if args.pair_first or args.only_pair_first:
         # general-position Z′ = 2 runs only (the pair is the two independent copies), on the same boxes
         pair_groups = [dict(g, tag=g["tag"] + "_pair", pair_first=True) for g in z2_general]
+    elif args.z2_split == "halves":
+        # each Z′ = 2 cell is searched once: the group's selection (same seed, so the same cells either way) is
+        # split by rank, even ranks pair-first and odd ranks one-at-a-time, so both get cells of every selection
+        # channel. "select" is the run's selection size, "parity" which ranks it searches (run_pipeline
+        # --conf-slice with stride 2).
+        for g in z2_general:
+            m = g["boxes"]
+            pair_groups.append(dict(g, tag=g["tag"] + "_pair", pair_first=True, pair_starts=args.pair_starts,
+                                    select=m, parity=0, boxes=len(range(0, m, 2))))
+            g.update(select=m, parity=1, boxes=len(range(1, m, 2)))
+        groups = [g for g in groups if g["boxes"] > 0]
     elif args.z2_pair_share > 0:
         # split each Z′ = 2 group's effort, not its boxes: pair-first searches EVERY box of the group with
         # --z2-pair-share of the starts per box, and the one-at-a-time run keeps the top (1 - share) of the boxes
@@ -384,6 +465,12 @@ def main():
             g["boxes"] -= max(1, round(g["boxes"] * args.z2_pair_share))
         groups = [g for g in groups if g["boxes"] > 0]
     groups = pair_groups if args.only_pair_first else groups + pair_groups
+    if args.site_z2 == "pair" and site_fits:
+        # a molecule that fits a special site keeps its dimer-based Z′ = 2 cells only: fitting a site says a
+        # symmetric conformer exists, not that the crystal uses it (OSEWEQ fits a 2-fold axis yet is Z′ = 2 on
+        # general positions), and UJIRIO02 was found by dimer-based cells only
+        groups = [g for g in groups if g.get("wyckoff") or g.get("pair_first") or abs(float(g["zprime"]) - 2.0) > 1e-6]
+        special_note += "; one-at-a-time Z′ = 2 dropped (--site-z2 pair)"
 
     out = Path(args.out).resolve() / args.code
     plan_name = ("blind_plan_special.json" if args.only_special else
@@ -402,8 +489,12 @@ def main():
                 f"{g['n_arrangements']} arrangements in this group)" if g.get("wyckoff") else
                 f"  pair-first ({args.pair_top} pairs x {g.get('pair_starts', args.pair_starts) // args.pair_top} starts per box)"
                 if g.get("pair_first") else "")
-        print(f"  {g['symbol']:<12} Hall {g['hall']:<4} Z'={g['zprime']:g}  {ptxt}  boxes={g['boxes']}{site}")
+        half = (f" ({'even' if g['parity'] == 0 else 'odd'} ranks of {g['select']})" if "parity" in g else "")
+        print(f"  {g['symbol']:<12} Hall {g['hall']:<4} Z'={g['zprime']:g}  {ptxt}  boxes={g['boxes']}{half}{site}")
     print(f"special-site branch: {special_note}")
+    if z2_skipped:
+        print(f"Z′ = 2 skipped in Hall {', '.join(map(str, z2_skipped))} (predicted p(Z′ = 2) < {args.skip_z2_max_p:g}; "
+              f"--skip-z2-halls)")
     if args.plan_only:
         return
     (out / plan_name).write_text(json.dumps(
@@ -411,6 +502,8 @@ def main():
          "top10": [[h, z, round(p, 4)] for h, z, p in probs[:10]]}, indent=1))
 
     tasks = make_tasks(groups, args.chunk_boxes, args.special_chunk_boxes)
+    # runtime/ (PyXtal fixes for spawned workers), then --pythonpath if given
+    pypath = ":".join([str(ROOT / "runtime")] + ([str(Path(args.pythonpath).resolve())] if args.pythonpath else []))
     pairs_npz = out / "pairs" / "pairs.npz"
     tdir = out / "tasks"
     tdir.mkdir(exist_ok=True)
@@ -422,10 +515,13 @@ def main():
             "--aux-checkpoint", args.aux_checkpoint, "--random-template",
             "--hall", str(g["hall"]), "--zprime", str(g["zprime"]),
             "--output-dir", str(out), "--tag", tk["tag"], "--sage", args.sage,
-            "--k", str(args.k), "--seed", str(args.seed), "--max-conf-runs", str(g["boxes"]),
+            "--k", str(args.k), "--seed", str(args.seed), "--max-conf-runs", str(g.get("select", g["boxes"])),
         ]
-        if tk["n_slices"] > 1:
-            cmd += ["--conf-slice", f"{tk['slice']}/{tk['n_slices']}"]
+        # a --z2-split halves run searches every other rank of its selection: slice j of n is ranks
+        # parity + 2j, parity + 2j + 2n, ...
+        stride = 2 if "parity" in g else 1
+        if tk["n_slices"] > 1 or stride > 1:
+            cmd += ["--conf-slice", f"{g.get('parity', 0) + stride * tk['slice']}/{stride * tk['n_slices']}"]
         if g.get("pair_first"):
             cmd += ["--pair-first", str(pairs_npz), "--pair-top", str(args.pair_top),
                     "--pair-starts", str(g.get("pair_starts", args.pair_starts))]
@@ -438,14 +534,18 @@ def main():
             cmd += ["--z2-pairing", "alternate"]
         # the search gets the SMILES only (never --csd-code/--db): the CSD entry is used only by the scoring below
         cmd += ["--smiles", f"'{smiles}'"]
-        # pair-first relaxes with the cell free only (no frozen-box pass)
-        cmd += [o for o in PROTOCOL if not (g.get("pair_first") and o == "--adaptive-relax")]
+        # pair-first relaxes with the cell free only (no frozen-box pass); --frozen inline takes the frozen
+        # structures of a general-position QRS box from its own relaxations instead of a second sweep
+        inline = args.frozen == "inline" and not g.get("pair_first") and not g.get("wyckoff")
+        cmd += [o for o in PROTOCOL if not ((g.get("pair_first") or inline) and o == "--adaptive-relax")]
+        if inline:
+            cmd += ["--save-frozen"]
         body = (
             f"# {args.code} task {k}: {g['symbol']} Hall {g['hall']} Z'={g['zprime']:g}"
             + (f" sites {g['wyckoff']}" if g.get("wyckoff") else "")
             + f" slice {tk['slice']}/{tk['n_slices']} of {g['boxes']} boxes\n"
             # PyXtal runtime fix for every process incl. spawn workers (cellnet/pyxtal_patches.py)
-            + f"export PYTHONPATH={ROOT / 'runtime'}${{PYTHONPATH:+:$PYTHONPATH}}\n"
+            + f"export PYTHONPATH={pypath}${{PYTHONPATH:+:$PYTHONPATH}}\n"
             + f"mkdir -p {out / tk['tag']}\n"
             + " ".join(cmd)
             + " --lattice-qrs-nproc $((NPROC/2)) --conf-nproc $NPROC"
@@ -473,7 +573,7 @@ def main():
             f"cd {ROOT}\n"
             'source "$(conda info --base)/etc/profile.d/conda.sh"; conda activate cellnet\n'
             'export PATH="$HOME/CHARMM/bin:$PATH" PYTHONUNBUFFERED=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1\n'
-            f"export PYTHONPATH={ROOT / 'runtime'}${{PYTHONPATH:+:$PYTHONPATH}}\n"
+            f"export PYTHONPATH={pypath}${{PYTHONPATH:+:$PYTHONPATH}}\n"
             f"python -m cellnet.pair_first build --smiles '{smiles}' --out {out / 'pairs'} "
             f"--nproc ${{SLURM_CPUS_PER_TASK:-{args.pair_cpus}}} --n-samples {args.pair_samples} "
             f"--sage {args.sage} --seed {args.seed}\n")
@@ -517,7 +617,7 @@ def main():
                  *([f"--constraint={args.constraint}"] if args.constraint else []),
                  "--time=1-00:00:00", f"--output={out}/score_%j.out",
                  # the Sage-relaxed reference must use the run's force field (its parameters.xml)
-                 f"--export=ALL,PYOCSE_OPENFF={resolve_sage(args.sage)}",
+                 f"--export=ALL,PYOCSE_OPENFF={resolve_sage(args.sage)},PYTHONPATH={pypath}",
                  str(ROOT / "EM/score_blind.sh"), str(out), args.code, str(Path(args.db).resolve()),
                  *[tk["tag"] for tk in tasks]],
                 capture_output=True, text=True, check=True, cwd=ROOT).stdout.strip()
@@ -532,7 +632,7 @@ def main():
                      f"--job-name=score-{ref}", "--nice=0", *([f"--partition={args.partition}"] if args.partition else []),
                      *([f"--constraint={args.constraint}"] if args.constraint else []),
                      "--time=1-00:00:00", f"--output={out}/score_{ref}_%j.out",
-                     f"--export=ALL,PYOCSE_OPENFF={resolve_sage(args.sage)}",
+                     f"--export=ALL,PYOCSE_OPENFF={resolve_sage(args.sage)},PYTHONPATH={pypath}",
                      str(ROOT / "EM/score_blind.sh"), str(out), ref, str(Path(args.db).resolve()),
                      *[tk["tag"] for tk in tasks]],
                     capture_output=True, text=True, check=True, cwd=ROOT).stdout.strip()

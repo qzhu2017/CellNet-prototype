@@ -145,6 +145,15 @@ def plan_target(code, fu_smiles, args):
         if any(w.multiplicity < len(g[0]) and any(f(w) for f in fits_list) for w in g):
             extra.append(n)
     psum = sum(p_num[n] for n in planned)
+    share = {n: args.total_boxes * p_num[n] / psum for n in planned}
+    if args.min_boxes > 0:
+        cells = {n: max(args.min_boxes, round(share[n])) for n in planned}
+    else:
+        # no top-up: exactly --total-boxes cells over the planned groups (largest remainder)
+        cells = {n: int(share[n]) for n in planned}
+        for n in sorted(planned, key=lambda n: -(share[n] - cells[n]))[: args.total_boxes - sum(cells.values())]:
+            cells[n] += 1
+    cells = {n: max(c, args.min_boxes_z1) for n, c in cells.items()}  # as run_blind.py --min-boxes-z1
     runs = []
     for n in planned + extra:
         h = best_hall[n]
@@ -152,9 +161,8 @@ def plan_target(code, fu_smiles, args):
         general = [a for a in arr if all(s == "1" for s in a[2]) and a[1] == 1.0]
         others = [a for a in arr if a not in general]
         # extra groups were added for their special sites only
-        for labels, zfu, symms in (general if n in planned else []):
-            boxes = max(args.min_boxes, round(args.total_boxes * p_num[n] / psum))
-            runs.append((h, n, labels, zfu, symms, boxes))
+        for labels, zfu, symms in (general if n in planned and cells[n] > 0 else []):
+            runs.append((h, n, labels, zfu, symms, cells[n]))
         for labels, zfu, symms in others[: args.max_special_runs]:
             runs.append((h, n, labels, zfu, symms, args.special_boxes))
     groups = []
@@ -183,7 +191,11 @@ def main():
     ap.add_argument("--special-groups", type=int, default=3)
     ap.add_argument("--max-records", type=int, default=4, help="most molecules in the asymmetric unit")
     ap.add_argument("--total-boxes", type=int, default=128)
-    ap.add_argument("--min-boxes", type=int, default=12)
+    ap.add_argument("--min-boxes", type=int, default=12,
+                    help="at least this many cells per group's all-general run; 0 = no top-up, exactly --total-boxes")
+    ap.add_argument("--min-boxes-z1", type=int, default=0,
+                    help="then raise every planned group's all-general run to at least this many cells "
+                    "(as scripts/run_blind.py --min-boxes-z1); 0 = off")
     ap.add_argument("--special-boxes", type=int, default=12)
     ap.add_argument("--max-special-runs", type=int, default=3)
     ap.add_argument("--chunk-boxes", type=int, default=6, help="boxes per array task (runs are sliced)")
@@ -199,6 +211,14 @@ def main():
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--sage", default="updated", help="force field: updated (updated Sage 2.1, default), 2.1 (published Sage 2.1), or an *.offxml file")
     ap.add_argument("--time", default="2-00:00:00", help="wall time per array task (tasks take 2-7 h)")
+    ap.add_argument("--frozen", choices=["pass", "inline"], default="pass",
+                    help="frozen-lattice structures of all-general runs: 'pass' runs a second, fixed-lattice sweep "
+                    "over the same boxes (--adaptive-relax); 'inline' saves each trial's fixed-lattice minimum from "
+                    "its own lattice-free relaxation instead (run_pipeline --save-frozen; needs a PyXtal with "
+                    "QRS(save_frozen)). Special-site (DFS) runs keep the separate pass")
+    ap.add_argument("--pythonpath", default="",
+                    help="directory put first on PYTHONPATH (after runtime/) in every task, e.g. a PyXtal source "
+                    "snapshot to run instead of the installed one")
     ap.add_argument("--plan-only", action="store_true")
     ap.add_argument("--submit", action="store_true")
     args = ap.parse_args()
@@ -225,6 +245,8 @@ def main():
         tdir.mkdir(exist_ok=True)
         (out / "logs").mkdir(exist_ok=True)
         ref_cif = str(Path(t["ref_cif"]).resolve())
+        # runtime/ (PyXtal fixes for spawned workers), then --pythonpath if given
+        pypath = ":".join([str(ROOT / "runtime")] + ([str(Path(args.pythonpath).resolve())] if args.pythonpath else []))
         for k, tk in enumerate(tasks):
             g = pl["groups"][tk["run"]]
             cmd = ["python", "scripts/run_pipeline.py", "--checkpoint", args.checkpoint,
@@ -235,12 +257,16 @@ def main():
                    "--max-conf-runs", str(g["boxes"])]
             if tk["n_slices"] > 1:
                 cmd += ["--conf-slice", f"{tk['slice']}/{tk['n_slices']}"]
-            cmd += PROTOCOL
+            # --frozen inline: an all-general run takes its frozen structures from its own relaxations
+            inline = args.frozen == "inline" and all(s == "1" for s in g["site_symmetry"])
+            cmd += [o for o in PROTOCOL if not (inline and o == "--adaptive-relax")]
+            if inline:
+                cmd += ["--save-frozen"]
             (tdir / f"task_{k}.sh").write_text(
                 f"# {code} task {k}: {g['symbol']} Hall {g['hall']} Z'(FU)={g['zprime_fu']:g} sites {g['wyckoff']} "
                 f"slice {tk['slice']}/{tk['n_slices']} of {g['boxes']} boxes\n"
                 # PyXtal runtime fix for every process incl. spawn workers (cellnet/pyxtal_patches.py)
-                f"export PYTHONPATH={ROOT / 'runtime'}${{PYTHONPATH:+:$PYTHONPATH}}\n"
+                f"export PYTHONPATH={pypath}${{PYTHONPATH:+:$PYTHONPATH}}\n"
                 f"mkdir -p {out / tk['tag']}\n"
                 + " ".join(cmd)
                 + " --lattice-qrs-nproc $((NPROC/2)) --conf-nproc $NPROC"

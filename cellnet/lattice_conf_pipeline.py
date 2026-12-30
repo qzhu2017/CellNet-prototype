@@ -2436,7 +2436,7 @@ def _site_needs_inversion(wps) -> bool:
 
 
 def _centrosymmetric_conformers(smi: str, wps, *, n_seeds: int = 10, n_embed: int = 30,
-                                max_keep: int = 30, e_window: float = 20.0, tol: float = 0.5):
+                                max_keep: int = 30, e_window: float = 20.0, tol: float = 0.5, seeds=None):
     """Build conformers with an exact inversion centre (point group Ci or higher).
 
     ETKDG + MMFF rarely lands exactly on a centrosymmetric conformer (HMX: none in 67, the
@@ -2448,28 +2448,74 @@ def _centrosymmetric_conformers(smi: str, wps, *, n_seeds: int = 10, n_embed: in
     the stereochemistry still matches the SMILES (an enantiopure chiral molecule never
     passes; a meso molecule does), the MMFF energy is within ``e_window`` kcal/mol of the
     lowest, and the conformer fits ``wps``. Uses the SMILES alone.
+
+    ``seeds``: further starting conformers (Cartesian coordinates in RDKit's AddHs atom order),
+    projected the same way. Seeding with the general-position pool carries its coverage over to
+    the inversion site (YOKBIK: only the general pool held the all-trans octyl chains).
     """
     from rdkit import Chem
     from rdkit.Chem import AllChem
     from pyxtal.molecule import pyxtal_molecule
 
-    mol = Chem.AddHs(Chem.MolFromSmiles(smi))
-    n = mol.GetNumAtoms()
-    ref = Chem.MolToSmiles(Chem.MolFromSmiles(smi))
+    heavy_mol = Chem.MolFromSmiles(smi)
+    mol = Chem.AddHs(heavy_mol)  # the heavy atoms keep their indices; the H atoms are appended
+    n, nh = mol.GetNumAtoms(), heavy_mol.GetNumAtoms()
+    ref = Chem.MolToSmiles(heavy_mol)
     ident = np.arange(n)
-    invols, seen_heavy = [], set()
-    for match in mol.GetSubstructMatches(mol, uniquify=False, useChirality=False, maxMatches=20000):
-        p = np.asarray(match)
-        if np.all(p[p] == ident) and np.all(p != ident):
-            heavy = tuple(p[i] for i in range(n) if mol.GetAtomWithIdx(i).GetAtomicNum() > 1)
-            # H pairings within one heavy pairing give the same geometry after minimisation
-            if heavy not in seen_heavy:
-                seen_heavy.add(heavy)
+    # Involutions of the heavy-atom graph, each extended to the H atoms (an atom's H go to its partner's H;
+    # other H pairings within one heavy pairing give the same geometry after minimisation). Matching with
+    # the H atoms included enumerates every H permutation: YOKBIK's two octyl chains give ~1.2 M
+    # automorphisms, and the first 20,000 matches were all H shuffles with the heavy atoms fixed, so no
+    # involution was found (also SITJUC, six methyl groups).
+    invols = []
+    for match in heavy_mol.GetSubstructMatches(heavy_mol, uniquify=False, useChirality=False, maxMatches=20000):
+        q = np.asarray(match)
+        if not (np.all(q[q] == ident[:nh]) and np.all(q != ident[:nh])):
+            continue
+        p = ident.copy()
+        p[:nh] = q
+        for i in range(nh):
+            hi = sorted(a.GetIdx() for a in mol.GetAtomWithIdx(i).GetNeighbors() if a.GetAtomicNum() == 1)
+            hj = sorted(a.GetIdx() for a in mol.GetAtomWithIdx(int(q[i])).GetNeighbors() if a.GetAtomicNum() == 1)
+            if len(hi) != len(hj):
+                break
+            p[hi] = hj
+        else:
+            if np.all(p[p] == ident) and np.all(p != ident):
                 invols.append(p)
     if not invols:
         return []
     m0 = pyxtal_molecule(smi + ".smi", fix=True)
     cands = []
+
+    def project(work, props, x0):
+        x0 = x0 - x0.mean(0)
+        for p in invols:
+            xs = 0.5 * (x0 - x0[p])
+            if np.abs(xs - x0).max() > 2.0:  # too far from this pairing to be worth relaxing
+                continue
+            trial = Chem.Mol(work)
+            trial.RemoveAllConformers()
+            conf = Chem.Conformer(n)
+            for i in range(n):
+                conf.SetAtomPosition(i, xs[i].tolist())
+            trial.AddConformer(conf, assignId=True)
+            ff = AllChem.MMFFGetMoleculeForceField(trial, props)
+            if ff is None:
+                continue
+            ff.Minimize(maxIts=2000)
+            x1 = trial.GetConformer().GetPositions()
+            x1 = x1 - x1.mean(0)
+            if np.abs(x1 + x1[p]).max() > 0.05:
+                continue
+            x1 = 0.5 * (x1 - x1[p])
+            for i in range(n):
+                trial.GetConformer().SetAtomPosition(i, x1[i].tolist())
+            Chem.AssignStereochemistryFrom3D(trial)
+            if Chem.MolToSmiles(Chem.RemoveHs(trial)) != ref:
+                continue
+            cands.append((ff.CalcEnergy(), trial))
+
     for seed in range(n_seeds):
         work = Chem.Mol(mol)
         ps = AllChem.ETKDGv3()
@@ -2480,33 +2526,14 @@ def _centrosymmetric_conformers(smi: str, wps, *, n_seeds: int = 10, n_embed: in
         AllChem.MMFFOptimizeMoleculeConfs(work)
         props = AllChem.MMFFGetMoleculeProperties(work)
         for cid in cids:
-            x0 = work.GetConformer(cid).GetPositions()
-            x0 = x0 - x0.mean(0)
-            for p in invols:
-                xs = 0.5 * (x0 - x0[p])
-                if np.abs(xs - x0).max() > 2.0:  # too far from this pairing to be worth relaxing
-                    continue
-                trial = Chem.Mol(work)
-                trial.RemoveAllConformers()
-                conf = Chem.Conformer(n)
-                for i in range(n):
-                    conf.SetAtomPosition(i, xs[i].tolist())
-                trial.AddConformer(conf, assignId=True)
-                ff = AllChem.MMFFGetMoleculeForceField(trial, props)
-                if ff is None:
-                    continue
-                ff.Minimize(maxIts=2000)
-                x1 = trial.GetConformer().GetPositions()
-                x1 = x1 - x1.mean(0)
-                if np.abs(x1 + x1[p]).max() > 0.05:
-                    continue
-                x1 = 0.5 * (x1 - x1[p])
-                for i in range(n):
-                    trial.GetConformer().SetAtomPosition(i, x1[i].tolist())
-                Chem.AssignStereochemistryFrom3D(trial)
-                if Chem.MolToSmiles(Chem.RemoveHs(trial)) != ref:
-                    continue
-                cands.append((ff.CalcEnergy(), trial))
+            project(work, props, work.GetConformer(cid).GetPositions())
+    if seeds is not None and len(seeds):
+        props = AllChem.MMFFGetMoleculeProperties(mol)
+        if props is not None:
+            for xyz in seeds:
+                xyz = np.asarray(xyz, float)
+                if xyz.shape == (n, 3):
+                    project(mol, props, xyz)
     if not cands:
         return []
     cands.sort(key=lambda t: t[0])
@@ -2531,15 +2558,205 @@ def _centrosymmetric_conformers(smi: str, wps, *, n_seeds: int = 10, n_embed: in
     return out
 
 
+def _pool_augment_enabled() -> bool:
+    """CELLNET_POOL_AUGMENT=1: add rotamer variants (_rotamer_variants) to every conformer pool and seed the
+    centrosymmetric conformers of an inversion site with the general-position pool. Default off."""
+    return os.environ.get("CELLNET_POOL_AUGMENT", "0").strip().lower() in ("1", "on", "true", "yes")
+
+
+_ROTATABLE = "[!$(*#*)&!D1]-&!@[!$(*#*)&!D1]"
+
+
+def _rotor_classes(heavy):
+    """Rotatable torsions of a heavy-atom RDKit molecule, grouped by graph symmetry.
+
+    Returns {class key: (kind, [(a, b, c, d), ...])}. The end atoms a and d are the highest-ranked
+    neighbours, so symmetry-equivalent torsions are defined alike. kind: "ar-ar" (biaryl; relaxation
+    flattens these, so they are not varied), "sp3-sp3" (alkyl), "other" (a conjugated aryl-X bond, an
+    aryl-S/O/CH2 bond, ...)."""
+    from rdkit import Chem
+
+    rank = list(Chem.CanonicalRankAtoms(heavy, breakTies=False))
+    sp3 = Chem.rdchem.HybridizationType.SP3
+
+    def end(x, other):
+        nb = [n.GetIdx() for n in heavy.GetAtomWithIdx(x).GetNeighbors() if n.GetIdx() != other]
+        return max(nb, key=lambda i: (rank[i], -i))
+
+    classes = {}
+    for b, c in heavy.GetSubstructMatches(Chem.MolFromSmarts(_ROTATABLE)):
+        ab, ac = heavy.GetAtomWithIdx(b), heavy.GetAtomWithIdx(c)
+        if ab.GetIsAromatic() and ac.GetIsAromatic():
+            kind = "ar-ar"
+        elif ab.GetHybridization() == sp3 and ac.GetHybridization() == sp3:
+            kind = "sp3-sp3"
+        else:
+            kind = "other"
+        if rank[b] > rank[c]:
+            b, c = c, b
+        key = (kind, rank[b], rank[c])
+        classes.setdefault(key, (kind, []))[1].append((end(b, c), b, c, end(c, b)))
+    return classes
+
+
+def _rotamer_variants(smi: str, pool, wps, *, max_base: int = 6, max_new: int = 96, e_window: float = 15.0,
+                      dup_deg: float = 20.0):
+    """Conformers that set one class of symmetry-equivalent rotatable torsions of a pool conformer to a
+    canonical value, plus one fully extended conformer (every alkyl torsion trans) per base conformer.
+
+    ETKDG + MMFF in vacuum and PyXtal's 90-degree torsion grid miss crystal rotamers: an aryl-S-CH3 group
+    turned 90-130 degrees from every pool conformer (FIQSEG, JUFRIO), an aryl-NO2/NH/C=O twist 33-51 degrees
+    off (QAXMEH53, XAFPAY, XAFPAY03), and fully extended alkyl chains (YOKBIK). Values: alkyl torsions 60,
+    180, 300; every other non-biaryl torsion a 30-degree grid. Equivalent torsions get the same value, or
+    alternating +/- values (an inversion centre maps a torsion to its negative). Each variant is
+    MMFF-minimised with those torsions held, kept within ``e_window`` kcal/mol of the lowest base energy,
+    and dropped if every varied-class torsion is within ``dup_deg`` of a conformer already kept. Bases: the
+    first ``max_base`` // 2 pool conformers and the most extended ones. Returns pyxtal_molecule objects that
+    fit ``wps``, lowest energy first, at most ``max_new``."""
+    from rdkit import Chem
+    from rdkit.Chem import AllChem, rdMolTransforms
+    from pyxtal.molecule import pyxtal_molecule
+
+    if not pool:
+        return []
+    heavy = Chem.MolFromSmiles(smi)
+    mol = Chem.AddHs(heavy)
+    n = mol.GetNumAtoms()
+    classes = {k: v for k, v in _rotor_classes(heavy).items() if v[0] != "ar-ar"}
+    if not classes:
+        return []
+    props = AllChem.MMFFGetMoleculeProperties(mol)
+    if props is None:
+        return []
+    quads = [q for _, qs in classes.values() for q in qs]
+
+    def with_coords(xyz):
+        m = Chem.Mol(mol)
+        m.RemoveAllConformers()
+        conf = Chem.Conformer(n)
+        for i, p in enumerate(xyz):
+            conf.SetAtomPosition(i, [float(v) for v in p])
+        m.AddConformer(conf, assignId=True)
+        return m
+
+    def energy(m):
+        ff = AllChem.MMFFGetMoleculeForceField(m, props)
+        return ff.CalcEnergy() if ff is not None else float("inf")
+
+    def tors(m):
+        conf = m.GetConformer()
+        return np.array([rdMolTransforms.GetDihedralDeg(conf, *q) for q in quads])
+
+    def held(m, settings):
+        """Minimise with these (quad, value) torsions held; None if MMFF cannot set it up."""
+        ff = AllChem.MMFFGetMoleculeForceField(m, props)
+        if ff is None:
+            return None
+        for (a, b, c, d), v in settings:
+            ff.MMFFAddTorsionConstraint(a, b, c, d, False, v, v, 1000.0)
+        ff.Minimize(maxIts=500)
+        return m
+
+    good = [m for m in pool if np.asarray(m.mol.cart_coords).shape == (n, 3)]
+    if not good:
+        return []
+    extent = [float(np.linalg.norm(np.asarray(m.mol.cart_coords) - np.asarray(m.mol.cart_coords).mean(0), axis=1).max())
+              for m in good]
+    order = list(range(min(max_base // 2, len(good))))
+    order += [i for i in np.argsort(extent)[::-1] if i not in order][: max_base - len(order)]
+    bases = [with_coords(good[i].mol.cart_coords) for i in order]
+    e_min = min(energy(b) for b in bases)
+
+    def circ(x):
+        return np.abs((x + 180.0) % 360.0 - 180.0)
+
+    seen = [tors(with_coords(m.mol.cart_coords)) for m in good]
+    cands = []
+    for base in bases:
+        jobs = []
+        chain = [q for kind, qs in classes.values() if kind == "sp3-sp3" for q in qs]
+        if chain:
+            jobs.append([(q, 180.0) for q in chain])
+        for kind, qs in classes.values():
+            grid = (60.0, 180.0, 300.0) if kind == "sp3-sp3" else tuple(range(0, 360, 30))
+            for v in grid:
+                jobs.append([(q, float(v)) for q in qs])
+                if len(qs) > 1:
+                    jobs.append([(q, float(v if k % 2 == 0 else -v)) for k, q in enumerate(qs)])
+        for settings in jobs:
+            m = Chem.Mol(base)
+            conf = m.GetConformer()
+            try:
+                for (a, b, c, d), v in settings:
+                    rdMolTransforms.SetDihedralDeg(conf, a, b, c, d, v)
+            except Exception:  # noqa: BLE001  (a torsion that cannot be set, e.g. a strained bond)
+                continue
+            if held(m, settings) is None:
+                continue
+            e = energy(m)
+            if not e <= e_min + e_window:
+                continue
+            t = tors(m)
+            if any(circ(t - s).max() < dup_deg for s in seen):
+                continue
+            seen.append(t)
+            cands.append((e, m))
+    cands.sort(key=lambda x: x[0])
+    m0 = pyxtal_molecule(smi + ".smi", fix=True)
+    out = []
+    for e, m in cands:
+        if len(out) >= max_new:
+            break
+        pm = m0.copy()
+        xyz = pm.align(m.GetConformer())
+        pm.reset_positions(xyz)
+        try:
+            pm.get_symmetry(symmetrize=True)
+        except Exception:  # noqa: BLE001
+            try:
+                pm.get_symmetry(symmetrize=False)
+            except Exception:  # noqa: BLE001
+                pass
+        pm.energy = e
+        if pm.get_orientations_in_wps(wps)[1]:
+            out.append(pm)
+    return out
+
+
 def _pregen_component_pool(smi: str, wps, *, n_iter: int = 20, n_conf: int = 200):
     """Mirror qrs_conf.pregen_component_pool without version-specific kwargs.
 
     For a site with an inversion centre the pool also gets conformers built with an exact
-    inversion centre (_centrosymmetric_conformers), which ETKDG alone often misses."""
+    inversion centre (_centrosymmetric_conformers), which ETKDG alone often misses. With
+    CELLNET_POOL_AUGMENT=1 the pool also gets rotamer variants (_rotamer_variants), and the
+    inversion-centre conformers are also built from the general-position pool."""
     pool, kind = _pregen_component_pool_base(smi, wps, n_iter=n_iter, n_conf=n_conf)
-    if _site_needs_inversion(wps) and smi not in _single_smiles():
+    augment = _pool_augment_enabled() and smi not in _single_smiles()
+    if augment and pool:
         try:
-            extra = _centrosymmetric_conformers(smi.strip(), wps)
+            rot = _rotamer_variants(smi.strip(), list(pool), wps)
+        except Exception as exc:  # keep the ETKDG pool
+            print(f"  rotamer variants failed ({exc})", flush=True)
+            rot = []
+        if rot:
+            pool = list(pool) + rot
+            kind = f"{kind}+rot{len(rot)}"
+    if _site_needs_inversion(wps) and smi not in _single_smiles():
+        seeds = None
+        if augment:
+            # seed the inversion-site pool with the (augmented) general-position pool
+            from pyxtal.symmetry import Group
+
+            gp = [Group(1, use_hall=True)[0]]
+            try:
+                gen, _ = _pregen_component_pool_base(smi, gp, n_iter=n_iter, n_conf=n_conf)
+                gen = list(gen or [])
+                gen += _rotamer_variants(smi.strip(), gen, gp)
+                seeds = [m.mol.cart_coords for m in gen]
+            except Exception as exc:  # keep the unseeded build
+                print(f"  general-pool seeds failed ({exc})", flush=True)
+        try:
+            extra = _centrosymmetric_conformers(smi.strip(), wps, seeds=seeds)
         except Exception as exc:  # keep the ETKDG pool
             print(f"  centrosymmetric conformer build failed ({exc})", flush=True)
             extra = []
@@ -3149,8 +3366,14 @@ def run_conf_qrs_one(
     pair_box: int = 0,
     first_timeout_min: float | None = 300.0,
     stall_timeout_min: float | None = 300.0,
+    save_frozen: bool = False,
 ) -> ConfQRSRecord:
     """One conformational search (PyXtal QRS, or DFS for special sites) in one box.
+
+    ``save_frozen`` (QRS with ``relax_lattice``): PyXtal also writes each trial's fixed-lattice
+    minimum, the first coordinates-only CHARMM call of its relaxation, to QRS-frozen-openffall.cif
+    under the trial's own label, so no separate frozen-lattice sweep is needed. Needs a PyXtal
+    with QRS(save_frozen=...).
 
     ``first_timeout_min`` / ``stall_timeout_min``: give up on the box when it has written no
     structure that long after the start, or no new one for that long (BoxWatchdog; None or 0
@@ -3367,6 +3590,10 @@ def run_conf_qrs_one(
         "N_min_matches": min_matches,
         "opt_lat": relax_lattice,
     }
+    if save_frozen and relax_lattice and optimizer_cls is QRS:
+        if "save_frozen" not in supported:
+            raise RuntimeError("--save-frozen needs a PyXtal whose QRS takes save_frozen (this one does not)")
+        optional["save_frozen"] = True
     qrs_kwargs.update({k: v for k, v in optional.items() if k in supported})
     setup_started = perf_counter()
     qrs = optimizer_cls(**{k: v for k, v in qrs_kwargs.items() if k in supported})

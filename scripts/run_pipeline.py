@@ -499,6 +499,16 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--save-frozen",
+        action="store_true",
+        help=(
+            "With --relax-lattice (QRS boxes): also write each trial's fixed-lattice minimum, the "
+            "first coordinates-only CHARMM call of its relaxation, to QRS-frozen-openffall.cif, in "
+            "place of a separate frozen-lattice sweep (--adaptive-relax). Needs a PyXtal whose QRS "
+            "takes save_frozen"
+        ),
+    )
+    parser.add_argument(
         "--adaptive-relax",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -1157,6 +1167,7 @@ def main() -> None:
                         pair_box=pair_box,
                         first_timeout_min=args.box_first_timeout,
                         stall_timeout_min=args.box_stall_timeout,
+                        save_frozen=args.save_frozen,
                     )
                     print(
                         f"    done: success_rate={rec.success_rate}  "
