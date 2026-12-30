@@ -17,11 +17,15 @@ whichever form is the target, so each molecule is searched once and scored again
     python benchmark/blind84.py summary [--nproc 24]    # blind84/summary.csv: found, closest, Sage rank per crystal
 
 Options after the subcommand that this script does not know are passed on to run_blind.py, e.g. Slurm settings
-(--partition P --constraint 'genoa|turin' --throttle 8 --nice 0) or plan settings (--sg-knn-weight 0).
-Run from the repository root in the cellnet environment, with CHARMM on PATH.
+(--partition P --constraint 'genoa|turin' --throttle 8 --nice 0) or plan settings (--sg-knn-weight 0); they come
+after RULE, so they also override it (--frozen pass, --min-boxes 12, ...).
+Run from the repository root in the cellnet environment, with CHARMM on PATH. RULE's --frozen inline needs a PyXtal
+whose QRS takes save_frozen (PyXtal branch qrs-save-frozen); if the installed one does not, add
+--pythonpath <a PyXtal source tree> to plan and submit (checked before anything is planned).
 
-Cost: the full plans of the 78 molecules are ~46,000 boxes (6 boxes per 24-CPU array task, roughly 2-6 h each;
-~0.9 M CPU-h if every task runs to the end). `stop` keeps every remaining task of the run(s) (Hall, Z′, sites)
+Cost: the full plans of the 78 molecules are 26,196 boxes in 9,033 tasks of at most 6 boxes on 24 CPUs: 192
+general-position boxes per molecule (14,976) and 11,220 special-site boxes in 51 molecules (the first rule: ~46,000
+boxes, ~0.9 M CPU-h if every task runs to the end; aspirin alone, 192 boxes: 1,408 CPU-h). `stop` keeps every remaining task of the run(s) (Hall, Z′, sites)
 that matched, so their hit statistics are complete, and cancels the pending tasks of all other runs once every
 form of a molecule has a match (< 0.3 Å); running tasks finish. The search never sees the reference, only the
 decision to stop spending CPU does; Sage ranks are then over the structures searched up to the stop. Tasks start
@@ -49,8 +53,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 # the standard blind rule (same for every molecule, never chosen from the true group): space-group settings until
-# their summed probability reaches 90 % (at most 10), 192 boxes split by probability, at least 12 per setting
-RULE = ["--sg-top-p", "0.9", "--max-halls", "10", "--total-boxes", "192", "--min-boxes", "12"]
+# their summed probability reaches 90 % (at most 10); exactly 192 boxes split by probability (no top-up); each
+# general-position Z′ = 2 box searched once (pair-first on the even selection ranks, mirror/twin on the odd ones);
+# frozen-lattice minima saved from the lattice-free relaxations (no second sweep); special sites only in the
+# planned settings. The first rule (blind84/ACSALA, Dec 2026) was the first four options with --min-boxes 12.
+RULE = ["--sg-top-p", "0.9", "--max-halls", "10", "--total-boxes", "192", "--min-boxes", "0",
+        "--z2-split", "halves", "--frozen", "inline", "--special-groups", "0"]
 MATCH_CUT = "0.3"
 LABEL_D = re.compile(r"-d([0-9.]+)")
 
@@ -64,6 +72,25 @@ def env():
     e = {k: v for k, v in os.environ.items() if not k.startswith("SLURM_")}  # safe to call inside a Slurm job
     e["PYTHONPATH"] = str(ROOT / "runtime") + (":" + e["PYTHONPATH"] if e.get("PYTHONPATH") else "")
     return e
+
+
+def check_frozen_inline(extra):
+    """--frozen inline needs a PyXtal whose QRS takes save_frozen: check the one the tasks will import."""
+    ap = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    ap.add_argument("--frozen")
+    ap.add_argument("--pythonpath", default="")
+    a, _ = ap.parse_known_args(RULE + extra)
+    if a.frozen != "inline":
+        return
+    e = env()
+    if a.pythonpath:
+        e["PYTHONPATH"] = ":".join([str(ROOT / "runtime"), str((ROOT / a.pythonpath).resolve())]
+                                   + e["PYTHONPATH"].split(":")[1:])
+    code = ("import inspect, sys; from pyxtal.optimize import QRS; "
+            "sys.exit('save_frozen' not in inspect.signature(QRS.__init__).parameters)")
+    if subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=e, capture_output=True).returncode:
+        sys.exit("RULE runs --frozen inline, which needs a PyXtal whose QRS takes save_frozen (this one does not): "
+                 "pass --pythonpath <PyXtal source with it> or --frozen pass")
 
 
 def targets(out):
@@ -293,8 +320,10 @@ def main():
     if a.command == "targets":
         cmd_targets(out)
     elif a.command == "plan":
+        check_frozen_inline(extra)
         cmd_plan(out, a.nproc, extra)
     elif a.command == "submit":
+        check_frozen_inline(extra)
         cmd_submit(out, {c for c in a.only.split(",") if c}, extra)
     elif a.command == "stop":
         cmd_stop(out, a.every)
